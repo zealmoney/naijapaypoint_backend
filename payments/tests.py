@@ -1163,6 +1163,298 @@ class WalletFundingTransactionSecurityTests(
             str(response.data),
         )
 
+    def _assert_terminal_failure_cannot_overwrite_success(
+        self,
+        provider_status,
+    ):
+        payment = PaymentTransaction.objects.create(
+            user=self.user,
+            amount=Decimal("5000.00"),
+            reference=f"NPP-RACE-{provider_status.upper()}",
+            status="pending",
+        )
+
+        wallet = self.user.wallet
+        wallet.refresh_from_db()
+        starting_balance = wallet.balance
+
+        def verify_with_interleaved_webhook(reference):
+            self.assertEqual(reference, payment.reference)
+
+            webhook_response = (
+                PaystackWebhookView._handle_charge_success(
+                    event_data={
+                        "status": "success",
+                        "reference": payment.reference,
+                        "amount": 500000,
+                        "currency": "NGN",
+                    },
+                    payload={
+                        "event": "charge.success",
+                    },
+                )
+            )
+
+            self.assertEqual(
+                webhook_response.status_code,
+                200,
+            )
+
+            payment.refresh_from_db()
+            self.assertEqual(payment.status, "success")
+
+            return {
+                "status": True,
+                "data": {
+                    "status": provider_status,
+                    "reference": payment.reference,
+                    "amount": 500000,
+                    "currency": "NGN",
+                },
+            }
+
+        with (
+            patch(
+                "payments.views.PaystackService.verify_transaction",
+                side_effect=verify_with_interleaved_webhook,
+            ) as mock_verify,
+            patch(
+                "payments.views.NotificationService.create_notification"
+            ),
+            patch(
+                "payments.views.EmailNotificationService.send_wallet_funded"
+            ),
+        ):
+            response = self.client.post(
+                "/api/payments/verify/",
+                {"reference": payment.reference},
+                format="json",
+            )
+
+            payment.refresh_from_db()
+            wallet.refresh_from_db()
+
+            self.assertEqual(payment.status, "success")
+            self.assertIsNotNone(payment.verified_at)
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data["status"], "success")
+
+            self.assertEqual(
+                wallet.balance,
+                starting_balance + Decimal("5000.00"),
+            )
+
+            self.assertEqual(
+                wallet.transactions.filter(
+                    reference=payment.reference,
+                    transaction_type="credit",
+                    amount=payment.amount,
+                ).count(),
+                1,
+            )
+
+            self.assertEqual(
+                Transaction.objects.filter(
+                    reference=payment.reference,
+                    service_type="wallet_funding",
+                    status="success",
+                ).count(),
+                1,
+            )
+
+            repeated_response = self.client.post(
+                "/api/payments/verify/",
+                {"reference": payment.reference},
+                format="json",
+            )
+
+            self.assertEqual(
+                repeated_response.status_code,
+                200,
+            )
+
+            mock_verify.assert_called_once_with(
+                payment.reference
+            )
+
+            wallet.refresh_from_db()
+
+            self.assertEqual(
+                wallet.balance,
+                starting_balance + Decimal("5000.00"),
+            )
+
+            self.assertEqual(
+                wallet.transactions.filter(
+                    reference=payment.reference,
+                ).count(),
+                1,
+            )
+
+    def test_stale_failed_verification_cannot_overwrite_success(
+        self,
+    ):
+        self._assert_terminal_failure_cannot_overwrite_success(
+            "failed"
+        )
+
+    def test_stale_abandoned_verification_cannot_overwrite_success(
+        self,
+    ):
+        self._assert_terminal_failure_cannot_overwrite_success(
+            "abandoned"
+        )
+
+    @patch(
+        "payments.views.PaystackService.verify_transaction"
+    )
+    def test_verify_abandoned_payment_marks_payment_failed(
+        self,
+        mock_verify,
+    ):
+        payment = PaymentTransaction.objects.create(
+            user=self.user,
+            amount=Decimal("5000.00"),
+            reference="NPP-VERIFY-ABANDONED",
+            status="pending",
+        )
+
+        wallet = self.user.wallet
+        wallet.refresh_from_db()
+        starting_balance = wallet.balance
+
+        mock_verify.return_value = {
+            "status": True,
+            "data": {
+                "status": "abandoned",
+                "reference": payment.reference,
+                "amount": 500000,
+                "currency": "NGN",
+            },
+        }
+
+        response = self.client.post(
+            "/api/payments/verify/",
+            {"reference": payment.reference},
+            format="json",
+        )
+
+        payment.refresh_from_db()
+        wallet.refresh_from_db()
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(payment.status, "failed")
+        self.assertEqual(wallet.balance, starting_balance)
+
+        self.assertFalse(
+            wallet.transactions.filter(
+                reference=payment.reference,
+            ).exists()
+        )
+
+        self.assertFalse(
+            Transaction.objects.filter(
+                reference=payment.reference,
+            ).exists()
+        )
+
+    @patch(
+        "payments.views.EmailNotificationService.send_wallet_funded"
+    )
+    @patch(
+        "payments.views.NotificationService.create_notification"
+    )
+    @patch(
+        "payments.views.PaystackService.verify_transaction"
+    )
+    def test_webhook_success_recovers_failed_verification(
+        self,
+        mock_verify,
+        mock_notification,
+        mock_email,
+    ):
+        payment = PaymentTransaction.objects.create(
+            user=self.user,
+            amount=Decimal("5000.00"),
+            reference="NPP-FAILED-THEN-SUCCESS",
+            status="pending",
+        )
+
+        wallet = self.user.wallet
+        wallet.refresh_from_db()
+        starting_balance = wallet.balance
+
+        mock_verify.return_value = {
+            "status": True,
+            "data": {
+                "status": "failed",
+                "reference": payment.reference,
+                "amount": 500000,
+                "currency": "NGN",
+            },
+        }
+
+        response = self.client.post(
+            "/api/payments/verify/",
+            {"reference": payment.reference},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, 400)
+
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, "failed")
+
+        event_data = {
+            "status": "success",
+            "reference": payment.reference,
+            "amount": 500000,
+            "currency": "NGN",
+        }
+
+        for _ in range(2):
+            webhook_response = (
+                PaystackWebhookView._handle_charge_success(
+                    event_data=event_data,
+                    payload={"event": "charge.success"},
+                )
+            )
+
+            self.assertEqual(
+                webhook_response.status_code,
+                200,
+            )
+
+        payment.refresh_from_db()
+        wallet.refresh_from_db()
+
+        self.assertEqual(payment.status, "success")
+        self.assertIsNotNone(payment.verified_at)
+
+        self.assertEqual(
+            wallet.balance,
+            starting_balance + Decimal("5000.00"),
+        )
+
+        self.assertEqual(
+            wallet.transactions.filter(
+                reference=payment.reference,
+                transaction_type="credit",
+                amount=payment.amount,
+            ).count(),
+            1,
+        )
+
+        self.assertEqual(
+            Transaction.objects.filter(
+                reference=payment.reference,
+                service_type="wallet_funding",
+                status="success",
+            ).count(),
+            1,
+        )
+
 class PaystackRefundServiceSecurityTests(TestCase):
     @patch("payments.services.requests.post")
     def test_invalid_json_refund_response_has_unknown_outcome(

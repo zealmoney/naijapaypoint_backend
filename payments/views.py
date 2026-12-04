@@ -467,8 +467,41 @@ class VerifyPaymentView(APIView):
         }
 
         if provider_status in terminal_failure_statuses:
-            payment.status = "failed"
-            payment.save(update_fields=["status"])
+            with transaction.atomic():
+                payment = (
+                    PaymentTransaction.objects
+                    .select_for_update()
+                    .get(
+                        id=payment.id,
+                        user=request.user,
+                    )
+                )
+
+                # A webhook or another verification request
+                # may have completed this payment while the
+                # external Paystack request was in progress.
+                if payment.status == "success":
+                    ensure_wallet_funding_transaction(
+                        payment,
+                        request.user,
+                    )
+
+                    award_referral_bonus_if_eligible(
+                        request.user
+                    )
+
+                    return Response(
+                        PaymentTransactionSerializer(
+                            payment
+                        ).data,
+                        status=status.HTTP_200_OK,
+                    )
+
+                if payment.status != "failed":
+                    payment.status = "failed"
+                    payment.save(
+                        update_fields=["status"]
+                    )
 
             return Response(
                 {
