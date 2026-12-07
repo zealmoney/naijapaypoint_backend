@@ -1455,6 +1455,228 @@ class WalletFundingTransactionSecurityTests(
             1,
         )
 
+    @patch(
+        "payments.views.PaystackService.verify_transaction"
+    )
+    def test_structured_payment_verification_responses(
+        self,
+        mock_verify,
+    ):
+        cases = [
+            ("ongoing", 202, "pending", "pending"),
+            ("pending", 202, "pending", "pending"),
+            ("processing", 202, "pending", "pending"),
+            ("queued", 202, "pending", "pending"),
+            ("abandoned", 400, "abandoned", "failed"),
+            ("failed", 400, "failed", "failed"),
+            ("reversed", 409, "reversed", "pending"),
+            ("unexpected", 202, "unknown", "pending"),
+            ("unavailable", 503, "unavailable", "pending"),
+        ]
+
+        wallet = self.user.wallet
+        wallet.refresh_from_db()
+        starting_balance = wallet.balance
+
+        for provider_status, http_code, api_status, db_status in cases:
+            with self.subTest(provider_status=provider_status):
+                payment = PaymentTransaction.objects.create(
+                    user=self.user,
+                    amount=Decimal("5000.00"),
+                    reference=f"NPP-STATUS-{provider_status.upper()}",
+                    status="pending",
+                )
+
+                if provider_status == "unavailable":
+                    mock_verify.return_value = {
+                        "status": False,
+                        "message": "Provider unavailable",
+                    }
+                else:
+                    mock_verify.return_value = {
+                        "status": True,
+                        "data": {
+                            "status": provider_status,
+                            "reference": payment.reference,
+                            "amount": 500000,
+                            "currency": "NGN",
+                        },
+                    }
+
+                response = self.client.post(
+                    "/api/payments/verify/",
+                    {"reference": payment.reference},
+                    format="json",
+                )
+
+                self.assertEqual(
+                    response.status_code,
+                    http_code,
+                )
+                self.assertEqual(
+                    response.data["payment_status"],
+                    api_status,
+                )
+                self.assertEqual(
+                    response.data["reference"],
+                    payment.reference,
+                )
+                self.assertIn("detail", response.data)
+
+                payment.refresh_from_db()
+                wallet.refresh_from_db()
+
+                self.assertEqual(payment.status, db_status)
+                self.assertEqual(wallet.balance, starting_balance)
+
+                self.assertFalse(
+                    wallet.transactions.filter(
+                        reference=payment.reference,
+                    ).exists()
+                )
+
+                self.assertFalse(
+                    Transaction.objects.filter(
+                        reference=payment.reference,
+                    ).exists()
+                )
+
+    @patch(
+        "payments.views.PaystackService.verify_transaction"
+    )
+    def test_non_success_status_rejects_invalid_reference(
+        self,
+        mock_verify,
+    ):
+        payment = PaymentTransaction.objects.create(
+            user=self.user,
+            amount=Decimal("5000.00"),
+            reference="NPP-STATUS-REFERENCE-CHECK",
+            status="pending",
+        )
+
+        wallet = self.user.wallet
+        wallet.refresh_from_db()
+        starting_balance = wallet.balance
+
+        for provider_status in (
+            "failed",
+            "abandoned",
+            "pending",
+            "reversed",
+            "unexpected",
+        ):
+            for provider_reference in (
+                "NPP-WRONG-REFERENCE",
+                "",
+                None,
+            ):
+                with self.subTest(
+                    provider_status=provider_status,
+                    provider_reference=provider_reference,
+                ):
+                    mock_verify.return_value = {
+                        "status": True,
+                        "data": {
+                            "status": provider_status,
+                            "reference": provider_reference,
+                            "amount": 500000,
+                            "currency": "NGN",
+                        },
+                    }
+
+                    response = self.client.post(
+                        "/api/payments/verify/",
+                        {"reference": payment.reference},
+                        format="json",
+                    )
+
+                    self.assertEqual(response.status_code, 400)
+                    self.assertNotIn(
+                        "payment_status",
+                        response.data,
+                    )
+
+                    payment.refresh_from_db()
+                    wallet.refresh_from_db()
+
+                    self.assertEqual(payment.status, "pending")
+                    self.assertEqual(
+                        wallet.balance,
+                        starting_balance,
+                    )
+
+                    self.assertFalse(
+                        wallet.transactions.filter(
+                            reference=payment.reference,
+                        ).exists()
+                    )
+
+                    self.assertFalse(
+                        Transaction.objects.filter(
+                            reference=payment.reference,
+                        ).exists()
+                    )
+
+    @patch(
+        "payments.views.PaystackService.verify_transaction"
+    )
+    def test_malformed_provider_data_remains_unconfirmed(
+        self,
+        mock_verify,
+    ):
+        payment = PaymentTransaction.objects.create(
+            user=self.user,
+            amount=Decimal("5000.00"),
+            reference="NPP-MALFORMED-STATUS-DATA",
+            status="pending",
+        )
+
+        wallet = self.user.wallet
+        wallet.refresh_from_db()
+        starting_balance = wallet.balance
+
+        for malformed_data in (None, [], "invalid", 123, True):
+            with self.subTest(data=malformed_data):
+                mock_verify.return_value = {
+                    "status": True,
+                    "data": malformed_data,
+                }
+
+                response = self.client.post(
+                    "/api/payments/verify/",
+                    {"reference": payment.reference},
+                    format="json",
+                )
+
+                self.assertEqual(response.status_code, 202)
+                self.assertEqual(
+                    response.data["payment_status"],
+                    "unknown",
+                )
+                self.assertEqual(
+                    response.data["reference"],
+                    payment.reference,
+                )
+
+                payment.refresh_from_db()
+                wallet.refresh_from_db()
+
+                self.assertEqual(payment.status, "pending")
+                self.assertEqual(wallet.balance, starting_balance)
+
+                self.assertFalse(
+                    wallet.transactions.filter(
+                        reference=payment.reference,
+                    ).exists()
+                )
+
+                self.assertFalse(
+                    Transaction.objects.filter(
+                        reference=payment.reference,
+                    ).exists()
+                )
+
 class PaystackRefundServiceSecurityTests(TestCase):
     @patch("payments.services.requests.post")
     def test_invalid_json_refund_response_has_unknown_outcome(

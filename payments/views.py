@@ -415,12 +415,42 @@ class VerifyPaymentView(APIView):
                         "Payment verification is "
                         "temporarily unavailable. "
                         "Please try again."
-                    )
+                    ),
+                    "reference": payment.reference,
+                    "payment_status": "unavailable",
                 },
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        data = paystack_response.get("data", {})
+        data = paystack_response.get("data")
+
+        if not isinstance(data, dict):
+            return Response(
+                {
+                    "detail": (
+                        "Payment status could not be "
+                        "confirmed. Please try again."
+                    ),
+                    "reference": payment.reference,
+                    "payment_status": "unknown",
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
+        provider_reference = str(
+            data.get("reference") or ""
+        ).strip()
+
+        if provider_reference != payment.reference:
+            return Response(
+                {
+                    "detail": (
+                        "Payment reference "
+                        "verification failed."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         provider_status = str(
             data.get("status") or ""
@@ -445,7 +475,9 @@ class VerifyPaymentView(APIView):
                     "detail": (
                         "Payment requires review. "
                         "No wallet credit was applied."
-                    )
+                    ),
+                    "reference": payment.reference,
+                    "payment_status": "reversed",
                 },
                 status=status.HTTP_409_CONFLICT,
             )
@@ -456,7 +488,9 @@ class VerifyPaymentView(APIView):
                     "detail": (
                         "Payment is still being "
                         "processed. Please try again."
-                    )
+                    ),
+                    "reference": payment.reference,
+                    "payment_status": "pending",
                 },
                 status=status.HTTP_202_ACCEPTED,
             )
@@ -505,8 +539,9 @@ class VerifyPaymentView(APIView):
 
             return Response(
                 {
-                    "detail":
-                        "Payment was not successful."
+                    "detail": "Payment was not successful.",
+                    "reference": payment.reference,
+                    "payment_status": provider_status,
                 },
                 status=status.HTTP_400_BAD_REQUEST,
             )
@@ -524,24 +559,11 @@ class VerifyPaymentView(APIView):
                     "detail": (
                         "Payment status could not be "
                         "confirmed. Please try again."
-                    )
+                    ),
+                    "reference": payment.reference,
+                    "payment_status": "unknown",
                 },
                 status=status.HTTP_202_ACCEPTED,
-            )
-
-        provider_reference = str(
-            data.get("reference") or ""
-        ).strip()
-
-        if provider_reference != payment.reference:
-            return Response(
-                {
-                    "detail": (
-                        "Payment reference "
-                        "verification failed."
-                    )
-                },
-                status=status.HTTP_400_BAD_REQUEST,
             )
 
         provider_currency = str(
