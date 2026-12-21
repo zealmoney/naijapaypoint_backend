@@ -28,3 +28,14 @@ class PaymentTransactionSerializer(serializers.ModelSerializer):
             "created_at",
             "verified_at",
         ]
+
+class PaymentRecoverySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = PaymentTransaction
+        fields = ("reference", "amount", "status", "platform", "recovery_status",
+                  "created_at", "dismissed_at", "recovery_deleted_at")
+        read_only_fields = fields
+
+
+class RecoveryReferenceSerializer(serializers.Serializer):
+    reference = serializers.CharField(max_length=255, trim_whitespace=False)

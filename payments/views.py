@@ -359,6 +359,7 @@ class InitializePaymentView(APIView):
             reference=reference,
             authorization_url=data.get("authorization_url"),
             status="pending",
+            platform=platform,
         )
 
         return Response(
@@ -409,6 +410,7 @@ class VerifyPaymentView(APIView):
         paystack_response = PaystackService.verify_transaction(reference)
 
         if not paystack_response.get("status"):
+            PaymentTransaction.objects.filter(pk=payment.pk).exclude(status="success").update(recovery_status="unavailable")
             return Response(
                 {
                     "detail": (
@@ -425,6 +427,7 @@ class VerifyPaymentView(APIView):
         data = paystack_response.get("data")
 
         if not isinstance(data, dict):
+            PaymentTransaction.objects.filter(pk=payment.pk).exclude(status="success").update(recovery_status="unknown")
             return Response(
                 {
                     "detail": (
@@ -464,6 +467,7 @@ class VerifyPaymentView(APIView):
         }
 
         if provider_status == "reversed":
+            PaymentTransaction.objects.filter(pk=payment.pk).exclude(status="success").update(recovery_status="reversed")
             logger.warning(
                 "Paystack reported reversed status "
                 "for payment %s.",
@@ -483,6 +487,7 @@ class VerifyPaymentView(APIView):
             )
 
         if provider_status in pending_statuses:
+            PaymentTransaction.objects.filter(pk=payment.pk).exclude(status="success").update(recovery_status="pending")
             return Response(
                 {
                     "detail": (
@@ -531,11 +536,9 @@ class VerifyPaymentView(APIView):
                         status=status.HTTP_200_OK,
                     )
 
-                if payment.status != "failed":
-                    payment.status = "failed"
-                    payment.save(
-                        update_fields=["status"]
-                    )
+                payment.status = "failed"
+                payment.recovery_status = provider_status
+                payment.save(update_fields=["status", "recovery_status"])
 
             return Response(
                 {
@@ -547,6 +550,7 @@ class VerifyPaymentView(APIView):
             )
 
         if provider_status != "success":
+            PaymentTransaction.objects.filter(pk=payment.pk).exclude(status="success").update(recovery_status="unknown")
             logger.warning(
                 "Paystack returned unknown payment "
                 "status %r for payment %s.",
@@ -651,7 +655,8 @@ class VerifyPaymentView(APIView):
 
             payment.status = "success"
             payment.verified_at = timezone.now()
-            payment.save(update_fields=["status", "verified_at"])
+            payment.recovery_status = "success"
+            payment.save(update_fields=["status", "verified_at", "recovery_status"])
 
             NotificationService.create_notification(
                 user=request.user,
@@ -1203,11 +1208,13 @@ class PaystackWebhookView(APIView):
 
             payment.status = "success"
             payment.verified_at = timezone.now()
+            payment.recovery_status = "success"
 
             payment.save(
                 update_fields=[
                     "status",
                     "verified_at",
+                    "recovery_status",
                 ]
             )
 

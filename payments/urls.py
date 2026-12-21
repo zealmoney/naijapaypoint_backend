@@ -6,7 +6,14 @@ from .views import (
     MobilePaymentCallbackView,
 )
 
+from .recovery_views import (
+    PaymentRecoveryListView, PaymentRecoveryDismissView, PaymentRecoveryDeleteView,
+)
+
 urlpatterns = [
+    path("recovery/", PaymentRecoveryListView.as_view(), name="payment_recovery"),
+    path("recovery/dismiss/", PaymentRecoveryDismissView.as_view(), name="payment_recovery_dismiss"),
+    path("recovery/<str:reference>/", PaymentRecoveryDeleteView.as_view(), name="payment_recovery_delete"),
     path(
         "initialize/",
         InitializePaymentView.as_view(),
