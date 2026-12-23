@@ -398,6 +398,7 @@ class KYCUpdateSerializer(serializers.ModelSerializer):
             "document_number": {
                 "required": False,
                 "allow_blank": True,
+                "write_only": True,
             },
             "identity_verification_method": {
                 "required": False,
@@ -415,107 +416,115 @@ class KYCUpdateSerializer(serializers.ModelSerializer):
 
         if instance:
             KYCService.ensure_editable(instance)
-        
-        identity_method = attrs.get(
-            "identity_verification_method",
-            getattr(instance, "identity_verification_method", ""),
-        )
 
-        identity_value = attrs.get(
-            "identity_verification_value",
-            getattr(instance, "identity_verification_value", ""),
-        )
+        if KYCService.is_future_birth_date(attrs.get("date_of_birth")):
+            raise serializers.ValidationError({
+                "date_of_birth": "Date of birth cannot be in the future."
+            })
 
-        if identity_value:
-            identity_value = str(identity_value).strip()
+        old_method = getattr(instance, "identity_verification_method", "")
+        identity_method = attrs.get("identity_verification_method", old_method)
+        method_changed = identity_method != old_method
 
-            if identity_method == KYCVerification.IdentityVerificationMethod.BVN:
-                if not identity_value.isdigit() or len(identity_value) != 11:
-                    raise serializers.ValidationError(
-                        {
-                            "identity_verification_value": (
-                                "BVN must be exactly 11 digits."
-                            )
-                        }
-                    )
+        old_document_type = getattr(instance, "document_type", "")
+        document_type = attrs.get("document_type", old_document_type)
+        document_type_changed = document_type != old_document_type
 
-            elif (
-                identity_method
-                == KYCVerification.IdentityVerificationMethod.PHONE_NUMBER
-            ):
-                cleaned_phone = (
-                    identity_value
-                    .replace(" ", "")
-                    .replace("-", "")
-                    .replace("(", "")
-                    .replace(")", "")
+        # Older clients may send empty text fields for saved/masked data.
+        # Treat blanks as omitted unless the method/type itself changes.
+        if not attrs.get("identity_verification_value"):
+            if method_changed:
+                attrs["identity_verification_value"] = ""
+            else:
+                attrs.pop("identity_verification_value", None)
+
+        if "identity_verification_value" in attrs and attrs["identity_verification_value"]:
+            value, error = KYCService.validate_identity_value(
+                identity_method, attrs["identity_verification_value"]
+            )
+            if error:
+                raise serializers.ValidationError({"identity_verification_value": error})
+            if method_changed and old_method:
+                old_value = getattr(instance, "identity_verification_value", "")
+                # BVNs and phone numbers can share the same length and syntax.
+                # Reject a stale value copied into the newly selected method.
+                old_normalized, _ = KYCService.validate_identity_value(
+                    identity_method, old_value
                 )
+                if value == old_normalized:
+                    raise serializers.ValidationError({
+                        "identity_verification_value": (
+                            "Enter a new value for the selected verification method."
+                        )
+                    })
+            attrs["identity_verification_value"] = value
 
-                if cleaned_phone.startswith("+"):
-                    digits = cleaned_phone[1:]
-                else:
-                    digits = cleaned_phone
+        if not attrs.get("document_number"):
+            if document_type_changed:
+                attrs["document_number"] = ""
+            else:
+                attrs.pop("document_number", None)
 
-                if not digits.isdigit() or len(digits) < 10 or len(digits) > 15:
-                    raise serializers.ValidationError(
-                        {
-                            "identity_verification_value": (
-                                "Enter a valid phone number."
-                            )
-                        }
-                    )
+        if KYCService.is_masked_identifier(attrs.get("document_number", "")):
+            raise serializers.ValidationError({
+                "document_number": "Enter the full document number."
+            })
 
-                attrs["identity_verification_value"] = cleaned_phone
+        if document_type_changed:
+            if (
+                old_document_type
+                and attrs.get("document_number")
+                and attrs["document_number"] == getattr(instance, "document_number", "")
+            ):
+                raise serializers.ValidationError({
+                    "document_number": "Enter a new number for the selected document type."
+                })
+            # Both sides belong to the old document type unless the client
+            # explicitly uploads replacements in this request.
+            attrs.setdefault("document_front", None)
+            attrs.setdefault("document_back", None)
 
-        document_type = attrs.get(
-            "document_type",
-            getattr(instance, "document_type", ""),
-        )
-
-        document_back = attrs.get(
-            "document_back",
-            getattr(instance, "document_back", None),
-        )
-
-        # Do not require the back while saving a draft. The requirement
-        # is enforced when the user submits the application.
-        attrs["_requires_document_back"] = (
-            document_type
-            in KYCService.DOCUMENTS_REQUIRING_BACK
-            and not document_back
-        )
-
+        # Drafts may be incomplete; submission enforces completeness.
         return attrs
 
     def update(self, instance, validated_data):
-        validated_data.pop(
-            "_requires_document_back",
-            None,
-        )
-
         identity_method_changed = (
             "identity_verification_method" in validated_data
             and validated_data["identity_verification_method"]
             != instance.identity_verification_method
         )
-
         identity_value_changed = (
             "identity_verification_value" in validated_data
             and validated_data["identity_verification_value"]
             != instance.identity_verification_value
         )
-
+        document_type_changed = (
+            "document_type" in validated_data
+            and validated_data["document_type"] != instance.document_type
+        )
         document_number_changed = (
             "document_number" in validated_data
-            and validated_data["document_number"]
-            != instance.document_number
+            and validated_data["document_number"] != instance.document_number
         )
 
         if identity_method_changed or identity_value_changed:
             instance.identity_verification_last4 = ""
 
-        if document_number_changed:
+        if document_type_changed or document_number_changed:
             instance.document_number_last4 = ""
+
+        # Compare before applying changes. Any changed application input
+        # can invalidate a prior result; never reset on a no-op draft PATCH.
+        # A new upload counts as a change even when its filename is identical.
+        image_fields = {"document_front", "document_back", "selfie"}
+        inputs_changed = any(
+            (value is not None or bool(getattr(instance, field_name)))
+            if field_name in image_fields
+            else getattr(instance, field_name) != value
+            for field_name, value in validated_data.items()
+        )
+        if inputs_changed or instance.status == KYCVerification.Status.REJECTED:
+            KYCService.reset_automated_verification(instance)
 
         # Editing a rejected application moves it back into draft mode.
         if instance.status in {

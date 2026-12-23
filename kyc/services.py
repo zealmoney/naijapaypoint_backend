@@ -111,13 +111,76 @@ class KYCService:
                 }
             )
 
+    @staticmethod
+    def is_masked_identifier(value: str) -> bool:
+        # Masked display values must never become raw verification inputs.
+        return any(
+            marker in value
+            for marker in ("*", "•", "●", "▪", "∙", "…", "...")
+        )
+
+    @staticmethod
+    def is_future_birth_date(value) -> bool:
+        if value is None:
+            return False
+        now = timezone.now()
+        today = (
+            timezone.localtime(now).date()
+            if timezone.is_aware(now)
+            else now.date()
+        )
+        return value > today
+
+    @classmethod
+    def validate_identity_value(cls, method: str, value: str) -> tuple[str, str]:
+        """Return the normalized raw input and a safe validation message."""
+        value = (value or "").strip()
+        if not value:
+            return "", ""
+        if cls.is_masked_identifier(value):
+            return "", "Enter the full identity verification value."
+        if method == KYCVerification.IdentityVerificationMethod.BVN:
+            if not (value.isascii() and value.isdigit() and len(value) == 11):
+                return "", "BVN must be exactly 11 digits."
+        elif method == KYCVerification.IdentityVerificationMethod.PHONE_NUMBER:
+            value = (
+                value.replace(" ", "").replace("-", "")
+                .replace("(", "").replace(")", "")
+            )
+            digits = value[1:] if value.startswith("+") else value
+            if not (digits.isascii() and digits.isdigit() and 10 <= len(digits) <= 15):
+                return "", "Enter a valid phone number."
+        else:
+            return "", "Select an identity verification method first."
+        return value, ""
+
+    @staticmethod
+    def reset_automated_verification(verification: KYCVerification) -> list[str]:
+        """Invalidate results tied to a previous set of verification inputs."""
+        defaults = {
+            "verification_provider": "",
+            "provider_reference": "",
+            "automated_verification_status": KYCVerification.AutomatedVerificationStatus.NOT_STARTED,
+            "identity_match_passed": None,
+            "document_authentic": None,
+            "face_match_passed": None,
+            "liveness_passed": None,
+            "face_match_score": None,
+            "provider_response": {},
+            "automated_verified_at": None,
+            "automated_verification_error": "",
+        }
+        for field, value in defaults.items():
+            setattr(verification, field, value)
+        return list(defaults)
+
     @classmethod
     def get_missing_submission_fields(
         cls,
         verification: KYCVerification,
     ) -> dict[str, str]:
         """
-        Return all fields that must be completed before submission.
+        Return fields that must be completed or corrected before submission.
         """
 
         required_fields = {
@@ -161,6 +224,34 @@ class KYCService:
                 "The back of this identity document is required."
             )
 
+        # Also reject historical invalid drafts when they are submitted,
+        # rather than relying solely on validation of new edits.
+        if cls.is_future_birth_date(verification.date_of_birth):
+            errors["date_of_birth"] = "Date of birth cannot be in the future."
+
+        if cls.is_masked_identifier(verification.document_number or ""):
+            errors["document_number"] = "Enter the full document number."
+
+        if verification.identity_verification_value:
+            _, identity_error = cls.validate_identity_value(
+                verification.identity_verification_method,
+                verification.identity_verification_value,
+            )
+            if identity_error:
+                errors["identity_verification_value"] = identity_error
+
+        if (
+            verification.document_type
+            and verification.document_type not in KYCVerification.DocumentType.values
+        ):
+            errors["document_type"] = "Select a valid document type."
+
+        if (
+            verification.identity_verification_method
+            and verification.identity_verification_method not in KYCVerification.IdentityVerificationMethod.values
+        ):
+            errors["identity_verification_method"] = "Select a valid identity verification method."
+
         return errors
 
     @classmethod
@@ -201,8 +292,10 @@ class KYCService:
                 }
             )
 
-        now = timezone.now()
+        # A fresh submission must never inherit an earlier provider result.
+        reset_fields = cls.reset_automated_verification(verification)
 
+        now = timezone.now()
         verification.status = KYCVerification.Status.SUBMITTED
         verification.submitted_at = now
 
@@ -237,6 +330,7 @@ class KYCService:
             update_fields=[
                 "status",
                 "submitted_at",
+                *reset_fields,
                 "reviewed_by",
                 "reviewed_at",
                 "review_note",
